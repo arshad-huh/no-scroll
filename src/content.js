@@ -88,26 +88,23 @@
   let progressDragging = false;
   let noNativeBarSince = 0;
 
-  // Tracks a single-finger touch so the mobile carousel's own gesture
-  // handler never receives a vertical swipe.
+  // Tracks every finger in the current gesture. The mobile carousel reacts to
+  // multi-finger swipes too, so a second touchstart must extend the guard
+  // instead of resetting it.
   const touchGuard = {
     active: false,
     allowed: false,
     blocked: false,
-    startX: 0,
-    startY: 0,
+    contacts: new Map(),
     log: [],
   };
 
-  // The mobile carousel also reacts to pointer events. Keep a matching guard
-  // so a blocked touch swipe cannot be interpreted as a pointer gesture.
+  // The mobile carousel also reacts to pointer events. Track every pointer in
+  // the gesture for the same reason.
   const pointerGuard = {
-    active: false,
     allowed: false,
     blocked: false,
-    id: null,
-    startX: 0,
-    startY: 0,
+    pointers: new Map(),
   };
 
   function gestureAllowed(target, event) {
@@ -119,6 +116,117 @@
     );
   }
 
+  // Per-contact start and current positions, keyed by touch identifier or
+  // pointer id. Contacts are added as fingers land, so a gesture that starts
+  // with one finger and gains another still has a start position for both.
+  function updateContacts(contacts, list, idOf) {
+    const points = [];
+    for (const item of list) {
+      const id = idOf(item);
+      let contact = contacts.get(id);
+      if (!contact) {
+        contact = {
+          startX: item.clientX,
+          startY: item.clientY,
+          x: item.clientX,
+          y: item.clientY,
+        };
+        contacts.set(id, contact);
+      } else {
+        contact.x = item.clientX;
+        contact.y = item.clientY;
+      }
+      points.push(contact);
+    }
+    return points;
+  }
+
+  function rebaseContacts(points) {
+    for (const point of points) {
+      point.startX = point.x;
+      point.startY = point.y;
+    }
+  }
+
+  function trackContacts(contacts, list, idOf) {
+    const before = contacts.size;
+    const points = updateContacts(contacts, list, idOf);
+    if (contacts.size > before) {
+      // A finger joined (or a new gesture started): measure the next
+      // movement from here, not from before the extra finger landed.
+      rebaseContacts(points);
+    }
+    return points;
+  }
+
+  /*
+   * Measures a gesture as the movement of the midpoint of all fingers plus
+   * the change in their average distance from that midpoint. A multi-finger
+   * swipe moves the midpoint (a pan); a pinch moves the fingers apart or
+   * together while the midpoint stays put. This is what lets pinch-zoom keep
+   * working while a two-finger vertical swipe is blocked.
+   */
+  function measureGesture(points) {
+    const count = points.length;
+    if (!count) return null;
+
+    let startCx = 0;
+    let startCy = 0;
+    let cx = 0;
+    let cy = 0;
+    for (const point of points) {
+      startCx += point.startX;
+      startCy += point.startY;
+      cx += point.x;
+      cy += point.y;
+    }
+    startCx /= count;
+    startCy /= count;
+    cx /= count;
+    cy /= count;
+
+    let startSpread = 0;
+    let spread = 0;
+    for (const point of points) {
+      startSpread += Math.hypot(point.startX - startCx, point.startY - startCy);
+      spread += Math.hypot(point.x - cx, point.y - cy);
+    }
+    startSpread /= count;
+    spread /= count;
+
+    return {
+      count,
+      dx: cx - startCx,
+      dy: cy - startCy,
+      spread: spread - startSpread,
+      distance: Math.hypot(cx - startCx, cy - startCy),
+    };
+  }
+
+  function isPinch(metrics) {
+    if (!metrics || metrics.count < 2) return false;
+    return (
+      Math.abs(metrics.spread) >= 12 &&
+      Math.abs(metrics.spread) >= metrics.distance * 0.75
+    );
+  }
+
+  // Only a vertical drag is a one-finger feed swipe; horizontal drags
+  // (seeking) and taps are left alone. With two or more fingers, any
+  // coordinated pan is blocked, in any direction, so a two-finger swipe or a
+  // diagonal drag cannot slip past. A pinch is never treated as a feed swipe.
+  function isFeedPan(metrics) {
+    if (!metrics || isPinch(metrics)) return false;
+    if (metrics.distance < 12) return false;
+    if (metrics.count > 1) return true;
+    return Math.abs(metrics.dy) > Math.abs(metrics.dx);
+  }
+
+  function blockGestureEvent(event) {
+    if (event.cancelable) event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
   function debugTouch(label, extra = {}) {
     if (!DEBUG) return;
     try {
@@ -127,6 +235,7 @@
         active: touchGuard.active,
         allowed: touchGuard.allowed,
         blocked: touchGuard.blocked,
+        fingers: touchGuard.contacts.size,
         ...extra,
       };
       touchGuard.log.push(entry);
@@ -622,6 +731,7 @@
     touchGuard.active = false;
     touchGuard.allowed = false;
     touchGuard.blocked = false;
+    touchGuard.contacts.clear();
   }
 
   function onTouchStart(event) {
@@ -629,17 +739,29 @@
       resetTouchGuard();
       return;
     }
-    if (!event.touches || event.touches.length !== 1) {
+    if (!event.touches || event.touches.length === 0) {
       resetTouchGuard();
       return;
     }
 
-    const touch = event.touches[0];
-    touchGuard.active = true;
-    touchGuard.startX = touch.clientX;
-    touchGuard.startY = touch.clientY;
-    touchGuard.blocked = false;
-    touchGuard.allowed = gestureAllowed(event.target, event);
+    if (!touchGuard.active) {
+      touchGuard.active = true;
+      touchGuard.allowed = gestureAllowed(event.target, event);
+      touchGuard.blocked = false;
+    } else if (
+      touchGuard.allowed &&
+      !gestureAllowed(event.target, event)
+    ) {
+      // A new finger landed on the feed, not on the control or panel the
+      // gesture started on: from here the gesture is lockable again.
+      touchGuard.allowed = false;
+    }
+
+    trackContacts(
+      touchGuard.contacts,
+      event.touches,
+      (touch) => touch.identifier
+    );
     debugTouch('start', {
       target:
         event.target && event.target.tagName
@@ -648,69 +770,127 @@
       inPanel: inShortsPanel(event.target),
       inControl: isPlayerControl(event.target),
       shouldBlock: shouldBlock(event.target, event),
+      touches: event.touches.length,
     });
   }
 
   function onTouchMove(event) {
-    // Let pinch-zoom through.
-    if (event.touches && event.touches.length > 1) return;
-
-    if (!touchGuard.active) {
-      // Synthetic touchmove without a recorded touchstart: stay conservative.
-      debugTouch('move-no-start', {
-        shouldBlock: shouldBlock(event.target, event),
-        inControl: isPlayerControl(event.target),
-      });
-      if (isPlayerControl(event.target)) return;
-      if (!shouldBlock(event.target, event)) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
+    if (!state.running || !state.enabled) {
+      resetTouchGuard();
       return;
     }
+    // Never skip multi-touch moves here: the mobile carousel treats a
+    // two-finger vertical drag as a feed swipe. Pinch-zoom is exempted by
+    // isFeedPan(), not by the number of touches.
+    if (!event.touches || event.touches.length === 0) return;
+
+    if (!touchGuard.active) {
+      // Synthetic touchmove without a recorded touchstart: start tracking now
+      // so a multi-finger swipe is still measured from its first move.
+      touchGuard.active = true;
+      touchGuard.allowed = gestureAllowed(event.target, event);
+      touchGuard.blocked = false;
+    }
+
+    const points = trackContacts(
+      touchGuard.contacts,
+      event.touches,
+      (touch) => touch.identifier
+    );
 
     if (touchGuard.allowed) {
       debugTouch('move-allowed');
       return;
     }
 
-    const touch = event.touches && event.touches[0];
-    if (!touch) return;
+    if (touchGuard.blocked) {
+      debugTouch('move-blocked');
+      blockGestureEvent(event);
+      return;
+    }
 
-    const dx = Math.abs(touch.clientX - touchGuard.startX);
-    const dy = Math.abs(touch.clientY - touchGuard.startY);
-    debugTouch('move', { dx, dy });
-    if (dy < 12 && dx < 12) return;
-    // Horizontal drags (seek) and taps are left alone; only a vertical feed
-    // swipe is cancelled.
-    if (dy <= dx) return;
+    const metrics = measureGesture(points);
+    if (!isFeedPan(metrics)) {
+      debugTouch('move-free', {
+        dx: Math.round(metrics ? metrics.dx : 0),
+        dy: Math.round(metrics ? metrics.dy : 0),
+        spread: Math.round(metrics ? metrics.spread : 0),
+      });
+      return;
+    }
 
     touchGuard.blocked = true;
-    debugTouch('move-blocked', { dx, dy });
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    debugTouch('move-blocked', {
+      dx: Math.round(metrics.dx),
+      dy: Math.round(metrics.dy),
+      spread: Math.round(metrics.spread),
+      fingers: metrics.count,
+    });
+    blockGestureEvent(event);
   }
 
   function onTouchEnd(event) {
     if (!touchGuard.active) return;
-    debugTouch('end', { wasBlocked: touchGuard.blocked });
-    if (touchGuard.blocked) {
+    const wasBlocked = touchGuard.blocked;
+    debugTouch('end', {
+      wasBlocked,
+      touches: event.touches ? event.touches.length : 0,
+    });
+    if (wasBlocked) {
       // The mobile carousel decides on touchend as well; stopping it here
-      // keeps a blocked swipe from navigating.
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      // keeps a blocked swipe from navigating. Stay blocked until every
+      // finger is up so lifting one finger does not open the gate.
+      blockGestureEvent(event);
     }
-    resetTouchGuard();
+    if (event.changedTouches) {
+      for (const touch of event.changedTouches) {
+        touchGuard.contacts.delete(touch.identifier);
+      }
+    }
+    if (!event.touches || event.touches.length === 0) {
+      resetTouchGuard();
+    } else {
+      // The remaining fingers continue as a fresh gesture. Rebase their start
+      // positions so movement before this point cannot mask a swipe.
+      rebaseContacts(
+        updateContacts(
+          touchGuard.contacts,
+          event.touches,
+          (touch) => touch.identifier
+        )
+      );
+    }
+  }
+
+  function onTouchCancel(event) {
+    if (!touchGuard.active) return;
+    debugTouch('cancel');
+    if (event.changedTouches) {
+      for (const touch of event.changedTouches) {
+        touchGuard.contacts.delete(touch.identifier);
+      }
+    }
+    if (!event.touches || event.touches.length === 0) {
+      resetTouchGuard();
+    } else {
+      rebaseContacts(
+        updateContacts(
+          touchGuard.contacts,
+          event.touches,
+          (touch) => touch.identifier
+        )
+      );
+    }
   }
 
   function resetPointerGuard() {
-    pointerGuard.active = false;
     pointerGuard.allowed = false;
     pointerGuard.blocked = false;
-    pointerGuard.id = null;
+    pointerGuard.pointers.clear();
   }
 
   function onPointerDown(event) {
-    if (event.pointerType === 'mouse' || !event.isPrimary) {
+    if (event.pointerType === 'mouse') {
       resetPointerGuard();
       return;
     }
@@ -718,35 +898,64 @@
       resetPointerGuard();
       return;
     }
-    pointerGuard.active = true;
-    pointerGuard.id = event.pointerId;
-    pointerGuard.startX = event.clientX;
-    pointerGuard.startY = event.clientY;
-    pointerGuard.blocked = false;
-    pointerGuard.allowed = gestureAllowed(event.target, event);
+
+    if (pointerGuard.pointers.size === 0) {
+      pointerGuard.allowed = gestureAllowed(event.target, event);
+      pointerGuard.blocked = false;
+    } else if (
+      pointerGuard.allowed &&
+      !gestureAllowed(event.target, event)
+    ) {
+      pointerGuard.allowed = false;
+    }
+
+    trackContacts(
+      pointerGuard.pointers,
+      [event],
+      (pointer) => pointer.pointerId
+    );
   }
 
   function onPointerMove(event) {
-    if (!pointerGuard.active || event.pointerId !== pointerGuard.id) return;
-    if (!event.isPrimary || pointerGuard.allowed) return;
+    const contact = pointerGuard.pointers.get(event.pointerId);
+    if (!contact) return;
+    contact.x = event.clientX;
+    contact.y = event.clientY;
 
-    const dx = Math.abs(event.clientX - pointerGuard.startX);
-    const dy = Math.abs(event.clientY - pointerGuard.startY);
-    if (dy < 12 && dx < 12) return;
-    if (dy <= dx) return;
+    if (pointerGuard.allowed) return;
+    if (pointerGuard.blocked) {
+      blockGestureEvent(event);
+      return;
+    }
+
+    const metrics = measureGesture([...pointerGuard.pointers.values()]);
+    if (!isFeedPan(metrics)) return;
 
     pointerGuard.blocked = true;
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    blockGestureEvent(event);
   }
 
   function onPointerUp(event) {
-    if (!pointerGuard.active || event.pointerId !== pointerGuard.id) return;
+    if (!pointerGuard.pointers.has(event.pointerId)) return;
     if (pointerGuard.blocked) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      blockGestureEvent(event);
     }
-    resetPointerGuard();
+    pointerGuard.pointers.delete(event.pointerId);
+    if (pointerGuard.pointers.size === 0) {
+      resetPointerGuard();
+    } else {
+      rebaseContacts([...pointerGuard.pointers.values()]);
+    }
+  }
+
+  function onPointerCancel(event) {
+    if (!pointerGuard.pointers.has(event.pointerId)) return;
+    pointerGuard.pointers.delete(event.pointerId);
+    if (pointerGuard.pointers.size === 0) {
+      resetPointerGuard();
+    } else {
+      rebaseContacts([...pointerGuard.pointers.values()]);
+    }
   }
 
   function onKeyDown(event) {
@@ -1210,7 +1419,7 @@
       passive: false,
       signal,
     });
-    window.addEventListener('touchcancel', resetTouchGuard, {
+    window.addEventListener('touchcancel', onTouchCancel, {
       capture: true,
       passive: true,
       signal,
@@ -1230,7 +1439,7 @@
       passive: false,
       signal,
     });
-    window.addEventListener('pointercancel', onPointerUp, {
+    window.addEventListener('pointercancel', onPointerCancel, {
       capture: true,
       passive: false,
       signal,

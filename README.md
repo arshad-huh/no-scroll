@@ -5,8 +5,9 @@ both the desktop and mobile web versions of YouTube.
 
 While it is on, the Shorts feed does not scroll. You can watch, listen, pause, seek,
 open comments, change the volume, and go fullscreen — but the wheel, trackpad,
-touch swipe, scrollbar, keyboard scroll keys, and YouTube's up/down arrows cannot
-move you to another Short. The Space key toggles play/pause while the lock is on.
+one- and two-finger touch swipes, scrollbar, keyboard scroll keys, and YouTube's
+up/down arrows cannot move you to another Short. The Space key toggles play/pause
+while the lock is on.
 
 The one exception is deliberate navigation: opening a link to another Short, using
 the address bar, or going back/forward is allowed. The extension locks onto the new
@@ -54,12 +55,15 @@ Web Store is optional.
 - Comments and the description panel; they have their own scroll areas.
 - The YouTube search box and the left guide.
 - `Ctrl`+mouse-wheel browser zoom.
-- Pinch-zoom on touch screens (one-finger vertical swipe is still blocked).
+- Pinch-zoom on touch screens (one- and two-finger swipes over the feed are
+  still blocked).
 
 ## What is blocked
 
 - Mouse-wheel and trackpad scrolling over the feed.
 - One-finger touch swipes over the feed.
+- Two-finger (and other multi-finger) touch swipes over the feed, including
+  diagonal ones.
 - `↑`, `↓`, `PageUp`, `PageDown`, `Home`, `End` when focus is on the page or player.
 - Dragging a scrollbar (the feed scrollbar is hidden).
 - Middle-click autoscroll.
@@ -72,9 +76,11 @@ The feed is frozen in three layers:
 1. **CSS** — a scoped class sets the Shorts scroll container to
    `overflow: hidden`, hides its scrollbar, and disables overscroll. All rules are
    scoped to `html.nss-active`, so the rest of YouTube is untouched.
-2. **Input guards** — capture-phase listeners cancel wheel, touch, vertical
-   navigation keys, and middle-click. They skip editable fields, inner scroll
-   areas such as the comments panel, and the player controls.
+2. **Input guards** — capture-phase listeners cancel wheel, touch (tracking
+   every finger in the gesture), vertical navigation keys, and middle-click.
+   Pinch-zoom is detected from the fingers moving apart or together and is left
+   alone. The guards skip editable fields, inner scroll areas such as the
+   comments panel, and the player controls.
 3. **Scroll guard** — if anything still moves the feed, the scroll position is
    restored to the Short that was locked. A short "settle" window pauses this
    guard after an intentional navigation (URL change or a link click) so YouTube
@@ -97,10 +103,11 @@ renames it.
 
 On mobile web, YouTube renders a transform-driven carousel (`shorts-carousel`)
 with a touch gesture overlay instead of a native scrolling feed. The extension
-locks `#carousel-scrollable-wrapper`, cancels vertical touch and pointer drags in
-the capture phase, and keeps the carousel on the same Short. Horizontal seek
-gestures, player controls, and the comments/description bottom sheet are left
-alone.
+locks `#carousel-scrollable-wrapper` and tracks every finger and pointer in a
+gesture. A coordinated drag moves the midpoint of the fingers and is cancelled;
+a pinch moves them apart or together and is allowed, so pinch-zoom still works.
+Horizontal seek gestures, player controls, and the comments/description bottom
+sheet are left alone.
 
 Current selectors (December 2026):
 
