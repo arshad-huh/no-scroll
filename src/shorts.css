@@ -1,10 +1,41 @@
 /*
  * No Scroll for Shorts
  *
- * Every rule is scoped to html.nss-active, a class content.js adds only while
- * the extension is enabled and the current page is a YouTube Shorts page.
- * Nothing here touches the rest of YouTube.
+ * The feed rules are scoped to html.nss-active, a class content.js adds only
+ * while the extension is enabled and the current page is a YouTube Shorts page.
+ *
+ * The navigation rules are scoped to html.nss-no-shorts-nav instead. That class
+ * is added on every YouTube page while the extension is enabled, because the
+ * Shorts menu entry is visible everywhere, not only on /shorts.
  */
+
+/*
+ * Shorts entries in YouTube's navigation menus.
+ *
+ *   - ytd-guide-entry-renderer ....... expanded desktop guide
+ *   - ytd-mini-guide-entry-renderer .. collapsed desktop / tablet guide
+ *   - ytm-pivot-bar-item-renderer .... mobile bottom navigation bar
+ *
+ * Entries are matched by the Shorts destination link so localized titles do
+ * not matter, with the title/aria-label as a fallback for renderers whose
+ * anchor temporarily has no href (the current expanded desktop guide is one).
+ * display: none removes the row entirely, so the remaining entries close up
+ * instead of leaving a gap.
+ */
+html.nss-no-shorts-nav ytd-guide-entry-renderer:has(a[href="/shorts"]),
+html.nss-no-shorts-nav ytd-guide-entry-renderer:has(a[href="/shorts/"]),
+html.nss-no-shorts-nav ytd-guide-entry-renderer:has(a[title="Shorts"]),
+html.nss-no-shorts-nav ytd-mini-guide-entry-renderer[aria-label="Shorts"],
+html.nss-no-shorts-nav ytd-mini-guide-entry-renderer[title="Shorts"],
+html.nss-no-shorts-nav ytd-mini-guide-entry-renderer:has(a[href="/shorts"]),
+html.nss-no-shorts-nav ytd-mini-guide-entry-renderer:has(a[href="/shorts/"]),
+html.nss-no-shorts-nav ytd-mini-guide-entry-renderer:has(a[title="Shorts"]),
+html.nss-no-shorts-nav ytm-pivot-bar-item-renderer:has(.pivot-shorts),
+html.nss-no-shorts-nav ytm-pivot-bar-item-renderer:has(a[href="/shorts"]),
+html.nss-no-shorts-nav ytm-pivot-bar-item-renderer:has(a[href="/shorts/"]),
+html.nss-no-shorts-nav ytm-pivot-bar-item-renderer:has(a[title="Shorts"]) {
+  display: none !important;
+}
 
 html.nss-active {
   overscroll-behavior-y: none !important;

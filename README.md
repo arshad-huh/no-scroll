@@ -3,11 +3,15 @@
 A small Chrome extension that keeps YouTube Shorts on **one Short at a time**, on
 both the desktop and mobile web versions of YouTube.
 
-While it is on, the Shorts feed does not scroll. You can watch, listen, pause, seek,
-open comments, change the volume, and go fullscreen — but the wheel, trackpad,
-one- and two-finger touch swipes, scrollbar, keyboard scroll keys, and YouTube's
-up/down arrows cannot move you to another Short. The Space key toggles play/pause
-while the lock is on.
+While it is on, the Shorts feed does not scroll. You can watch, listen, pause,
+seek, open comments, change the volume, and go fullscreen — but the wheel,
+trackpad, one- and two-finger touch swipes, scrollbar, keyboard scroll keys, and
+YouTube's up/down arrows cannot move you to another Short. The Space key toggles
+play/pause while the lock is on.
+
+It also removes the Shorts entry from YouTube's navigation menus: the left guide
+and the collapsed mini guide on desktop, and the bottom navigation bar on mobile
+web.
 
 The one exception is deliberate navigation: opening a link to another Short, using
 the address bar, or going back/forward is allowed. The extension locks onto the new
@@ -39,6 +43,8 @@ Web Store is optional.
 - The setting is stored with Chrome sync and applies to every open YouTube tab
   immediately. No page refresh is needed.
 - Enabled by default.
+- While the switch is on, the Shorts entry is hidden from each navigation menu
+  on every YouTube page. Turn the switch off to bring it back.
 - To leave the Short you are on, turn the switch off and scroll, or open a
   different Short from a link or the address bar.
 
@@ -53,12 +59,12 @@ Web Store is optional.
   high page zoom), a slim fallback progress bar appears at the bottom of the
   screen. It tracks the active Short and can be clicked or dragged to seek.
 - Comments and the description panel; they have their own scroll areas.
-- The YouTube search box and the left guide.
+- The YouTube search box and the rest of the left guide.
 - `Ctrl`+mouse-wheel browser zoom.
 - Pinch-zoom on touch screens (one- and two-finger swipes over the feed are
   still blocked).
 
-## What is blocked
+## What is blocked or hidden
 
 - Mouse-wheel and trackpad scrolling over the feed.
 - One-finger touch swipes over the feed.
@@ -68,6 +74,8 @@ Web Store is optional.
 - Dragging a scrollbar (the feed scrollbar is hidden).
 - Middle-click autoscroll.
 - YouTube's on-screen up/down navigation arrows (hidden while the lock is on).
+- The Shorts entry in the desktop guide, the collapsed mini guide and the mobile
+  bottom navigation bar (hidden while the extension is on).
 
 ## How it works
 
@@ -85,6 +93,12 @@ The feed is frozen in three layers:
    restored to the Short that was locked. A short "settle" window pauses this
    guard after an intentional navigation (URL change or a link click) so YouTube
    can move its player, then the lock re-engages.
+
+Hiding the Shorts menu entry is separate from the lock and is pure CSS. While the
+switch is on, `content.js` adds `html.nss-no-shorts-nav` on every YouTube page;
+`shorts.css` then hides the Shorts entries in the guide, mini guide and mobile
+bottom bar. `display: none` lets the remaining entries close up, and no nodes are
+removed, so turning the extension off restores YouTube immediately.
 
 Two player fixes are included:
 
@@ -124,6 +138,9 @@ Current selectors (December 2026):
 | Mobile active slot | `#carousel-player-slot` |
 | Mobile player | `#movie_player` |
 | Mobile comments / description | `ytm-engagement-panel`, `bottom-sheet-container` |
+| Desktop Shorts nav entry | `ytd-guide-entry-renderer:has(a[title="Shorts"])` |
+| Collapsed desktop Shorts nav entry | `ytd-mini-guide-entry-renderer:has(a[href="/shorts/"])` |
+| Mobile Shorts nav entry | `ytm-pivot-bar-item-renderer:has(.pivot-shorts)` |
 
 These are YouTube internals and can change at any time; the code keeps fallbacks
 for each one.
@@ -177,4 +194,6 @@ No build step, no dependencies, no background worker, no external requests.
 
 The extension asks only for the `storage` permission. It does not read, collect,
 or transmit browsing data, and it makes no network requests. It runs a content
-script only on `youtube.com` pages, and the lock activates only on `/shorts`.
+script only on `youtube.com` pages; the scroll lock activates only on `/shorts`,
+and the enabled switch also applies the CSS class that hides the Shorts menu
+entry.

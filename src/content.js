@@ -12,6 +12,10 @@
  * between .reel-video-in-sequence-new slots, so the extension locks the slot
  * holding the player. Older ytd-reel-video-renderer[is-active] UIs are kept as
  * fallbacks.
+ *
+ * Separately, while the extension is enabled, the nss-no-shorts-nav class hides
+ * YouTube's Shorts entry in the desktop guide, the mini guide and the mobile
+ * bottom bar. That rule is site-wide and independent of the /shorts lock.
  */
 (() => {
   'use strict';
@@ -1491,7 +1495,17 @@
     queueSync();
   }
 
+  function applyNavigationHiding() {
+    // Hiding the Shorts navigation entry is not tied to the current page, so
+    // it follows the setting instead of the /shorts lock lifecycle.
+    document.documentElement.classList.toggle(
+      'nss-no-shorts-nav',
+      state.enabled
+    );
+  }
+
   function applyEnabled() {
+    applyNavigationHiding();
     if (!state.enabled) {
       deactivate();
       return;
@@ -1519,6 +1533,10 @@
   }
 
   function init() {
+    // Add the navigation rule before the asynchronous setting read so the
+    // Shorts entry never flashes in the guide. readSetting() removes the class
+    // again if the switch is off.
+    applyNavigationHiding();
     readSetting();
 
     try {
