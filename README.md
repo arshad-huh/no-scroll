@@ -1,0 +1,150 @@
+# No Scroll for Shorts
+
+A small Chrome extension that keeps YouTube Shorts on **one Short at a time**.
+
+While it is on, the Shorts feed does not scroll. You can watch, listen, pause, seek,
+open comments, change the volume, and go fullscreen — but the wheel, trackpad,
+touch swipe, scrollbar, keyboard scroll keys, and YouTube's up/down arrows cannot
+move you to another Short. The Space key toggles play/pause while the lock is on.
+
+The one exception is deliberate navigation: opening a link to another Short, using
+the address bar, or going back/forward is allowed. The extension locks onto the new
+Short once it loads. You can also toggle the extension off at any time.
+
+## Install (load unpacked)
+
+1. Open `chrome://extensions` in Chrome.
+2. Turn on **Developer mode** in the top-right corner.
+3. Click **Load unpacked** and select the project folder (the one that contains
+   `manifest.json`).
+4. Pin **No Scroll for Shorts** from the puzzle-piece menu.
+5. Open a Short at `youtube.com/shorts/...` and refresh the tab once. (Tabs that
+   were already open before installing do not have the content script yet.)
+
+After that, the extension works on every Shorts page you visit. Click the toolbar
+icon to turn the lock on or off.
+
+Loading the extension folder is enough for personal use. Publishing to the Chrome
+Web Store is optional.
+
+## Use
+
+- The popup has one switch: **Lock Shorts scrolling**.
+- The setting is stored with Chrome sync and applies to every open YouTube tab
+  immediately. No page refresh is needed.
+- Enabled by default.
+- To leave the Short you are on, turn the switch off and scroll, or open a
+  different Short from a link or the address bar.
+
+## What stays usable
+
+- Play/pause, mute, volume, captions and fullscreen.
+- Space toggles play/pause, even though the Shorts player often ignores Space
+  itself.
+- The seek bar, including touch dragging.
+- If the native progress bar is clipped below the screen (short browser window or
+  high page zoom), a slim fallback progress bar appears at the bottom of the
+  screen. It tracks the active Short and can be clicked or dragged to seek.
+- Comments and the description panel; they have their own scroll areas.
+- The YouTube search box and the left guide.
+- `Ctrl`+mouse-wheel browser zoom.
+- Pinch-zoom on touch screens (one-finger vertical swipe is still blocked).
+
+## What is blocked
+
+- Mouse-wheel and trackpad scrolling over the feed.
+- One-finger touch swipes over the feed.
+- `↑`, `↓`, `PageUp`, `PageDown`, `Home`, `End` when focus is on the page or player.
+- Dragging a scrollbar (the feed scrollbar is hidden).
+- Middle-click autoscroll.
+- YouTube's on-screen up/down navigation arrows (hidden while the lock is on).
+
+## How it works
+
+The feed is frozen in three layers:
+
+1. **CSS** — a scoped class sets the Shorts scroll container to
+   `overflow: hidden`, hides its scrollbar, and disables overscroll. All rules are
+   scoped to `html.nss-active`, so the rest of YouTube is untouched.
+2. **Input guards** — capture-phase listeners cancel wheel, touch, vertical
+   navigation keys, and middle-click. They skip editable fields, inner scroll
+   areas such as the comments panel, and the player controls.
+3. **Scroll guard** — if anything still moves the feed, the scroll position is
+   restored to the Short that was locked. A short "settle" window pauses this
+   guard after an intentional navigation (URL change or a link click) so YouTube
+   can move its player, then the lock re-engages.
+
+Two player fixes are included:
+
+- The Shorts player often ignores Space. While the lock is on, a Space press on
+  the page or player explicitly calls the player's play/pause API. Space on a
+  focused button, link or input is left alone.
+- If the native progress bar ends up below the visible area (short window or high
+  page zoom), a slim seekable fallback bar is placed at the bottom of the screen.
+  It appears only when needed and is removed when the native bar is visible again.
+
+YouTube's current Shorts UI uses a single `#shorts-player` that is moved between
+`.reel-video-in-sequence-new` slots. The extension locks the slot that contains
+the player. Older `ytd-reel-video-renderer[is-active]` pages are supported as a
+fallback, and the scroll container is also discovered dynamically if YouTube
+renames it.
+
+Current selectors (December 2026):
+
+| Part | Selector |
+| --- | --- |
+| Shorts root | `ytd-shorts` |
+| Feed scroller | `#shorts-container` |
+| Active slot | `.reel-video-in-sequence-new` containing `#shorts-player` |
+| Older active slot | `ytd-reel-video-renderer[is-active]` |
+| Navigation arrows | `#navigation-button-up`, `#navigation-button-down`, `.navigation-container` |
+| Comments / description panel | `#shorts-panel-container`, `#anchored-panel` |
+
+These are YouTube internals and can change at any time; the code keeps fallbacks
+for each one.
+
+## Project layout
+
+```
+manifest.json          Manifest V3, storage permission, content script
+src/content.js         lock engine, input guards, SPA lifecycle
+src/shorts.css         scoped freeze/hide rules
+src/popup.html         toolbar popup
+src/popup.css          popup styling (light/dark)
+src/popup.js           setting read/write
+icons/                 16/32/48/128 px PNG icons
+```
+
+No build step, no dependencies, no background worker, no external requests.
+
+## Troubleshooting
+
+- **Nothing happens on a Shorts tab:** refresh the tab after installing or
+  reloading the extension. Also check that the popup switch is on.
+- **YouTube changed its layout:** the selector logic lives in `src/content.js` and
+  includes fallbacks. Update it and reload the extension at `chrome://extensions`.
+- **It interferes with something:** click the toolbar icon and switch it off. The
+  page returns to normal immediately.
+- **The progress bar is missing:** in a short browser window or at high zoom, the
+  native bar sits below the visible screen. The extension then shows a slim
+  fallback bar at the bottom of the page; click or drag it to seek. If neither the
+  native nor the fallback bar is visible, reload the extension and refresh the tab.
+- **After editing the code:** click the reload icon on the extension card at
+  `chrome://extensions`, then refresh the YouTube tab.
+
+## Limitations
+
+- Desktop Chromium only (Chrome, Edge, Brave, Opera, Vivaldi). Mobile Chrome does
+  not allow extensions.
+- It locks the full Shorts player. It does not hide Shorts shelves on the home
+  page or search results.
+- It is a self-control tool, not a security boundary. The toggle and DevTools are
+  always available.
+- YouTube's DOM is not a public API; future redesigns may require a selector
+  update.
+
+## Privacy
+
+The extension asks only for the `storage` permission. It does not read, collect,
+or transmit browsing data, and it makes no network requests. It runs a content
+script only on `youtube.com` pages, and the lock activates only on `/shorts`.

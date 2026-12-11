@@ -1,0 +1,82 @@
+/*
+ * No Scroll for Shorts
+ *
+ * Every rule is scoped to html.nss-active, a class content.js adds only while
+ * the extension is enabled and the current page is a YouTube Shorts page.
+ * Nothing here touches the rest of YouTube.
+ */
+
+html.nss-active {
+  overscroll-behavior-y: none !important;
+}
+
+/*
+ * Freeze the Shorts feed. The container is normally a native vertical
+ * scroller with overflow-y: scroll, so this is the first line of defence.
+ */
+html.nss-active #shorts-container,
+html.nss-active [data-nss-lock] {
+  overflow: hidden !important;
+  overflow-y: hidden !important;
+  overscroll-behavior: none !important;
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+  touch-action: pan-x pinch-zoom !important;
+}
+
+html.nss-active #shorts-container::-webkit-scrollbar,
+html.nss-active [data-nss-lock]::-webkit-scrollbar {
+  width: 0 !important;
+  height: 0 !important;
+  display: none !important;
+}
+
+/*
+ * Hide the on-screen up/down navigation arrows (strict mode). visibility
+ * instead of display keeps the 96px navigation column in the layout, so the
+ * player does not jump sideways when the arrow buttons disappear. Only the
+ * buttons themselves are hidden; the column is left alone so any other
+ * YouTube controls that live there (for example a progress bar in some
+ * layouts) are not affected.
+ */
+html.nss-active ytd-shorts #navigation-button-up,
+html.nss-active ytd-shorts #navigation-button-down,
+html.nss-active ytd-shorts .navigation-button {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+/*
+ * Fallback progress bar.
+ *
+ * The native Shorts progress bar sits at the bottom of the video. In a short
+ * browser window (or at high page zoom) the video is taller than the feed, so
+ * that bar ends up below the visible area. Because the feed is locked, the
+ * user cannot scroll down to reveal it. In that case content.js adds this
+ * slim, seekable bar at the bottom of the screen.
+ */
+#nss-progress {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  width: 0;
+  height: 5px;
+  display: none;
+  z-index: 2147483000;
+  background: rgba(255, 255, 255, 0.35);
+  box-shadow: 0 -1px 6px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+  touch-action: none;
+}
+
+#nss-progress[data-visible="1"] {
+  display: block;
+}
+
+#nss-progress .nss-progress-fill {
+  width: 0;
+  height: 100%;
+  background: #ff0033;
+  transition: width 120ms linear;
+}
+

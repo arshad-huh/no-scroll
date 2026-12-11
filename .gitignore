@@ -1,0 +1,18 @@
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Editors
+.vscode/
+.idea/
+*.suo
+*.user
+
+# Packaged extension artifacts
+*.zip
+*.crx
+*.pem
+
+# Dependencies (not used, kept for safety)
+node_modules/

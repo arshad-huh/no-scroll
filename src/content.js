@@ -1,0 +1,969 @@
+/*
+ * No Scroll for Shorts — content script
+ *
+ * Runs on every youtube.com page (declared in manifest.json) but only does
+ * anything on /shorts. The lock is built in three layers:
+ *
+ *   1. CSS freezes the Shorts feed scroller (overflow: hidden).
+ *   2. Input guards cancel wheel, touch, vertical scroll keys and middle-click.
+ *   3. A scroll guard restores the locked position if anything still moves it.
+ *
+ * The current Shorts UI uses one player ( #shorts-player ) that is moved
+ * between .reel-video-in-sequence-new slots, so the extension locks the slot
+ * holding the player. Older ytd-reel-video-renderer[is-active] UIs are kept as
+ * fallbacks.
+ */
+(() => {
+  'use strict';
+
+  const DEBUG = false;
+  const DEFAULT_ENABLED = true;
+  const INITIAL_SETTLE_MS = 1400;
+  const NAV_SETTLE_MS = 1000;
+  const URL_POLL_MS = 900;
+  const BLOCKED_KEYS = new Set([
+    'ArrowUp',
+    'ArrowDown',
+    'PageUp',
+    'PageDown',
+    'Home',
+    'End',
+  ]);
+
+  const state = {
+    enabled: DEFAULT_ENABLED,
+    settingLoaded: false,
+    running: false,
+    root: null,
+    scroller: null,
+    activeItem: null,
+    pinTop: 0,
+    pinReady: false,
+    settlePending: false,
+    settleUntil: 0,
+    settleTimer: 0,
+    resizeTimer: 0,
+    syncQueued: false,
+    observer: null,
+    inputAbort: null,
+    lastHref: location.href,
+  };
+
+  const log = (...args) => {
+    if (DEBUG) console.debug('[No Scroll for Shorts]', ...args);
+  };
+
+  function debugState(label) {
+    if (!DEBUG) return;
+    try {
+      document.documentElement.dataset.nssDebug = JSON.stringify({
+        label,
+        enabled: state.enabled,
+        running: state.running,
+        pinReady: state.pinReady,
+        settlePending: state.settlePending,
+        settleIn: Math.round(state.settleUntil - performance.now()),
+        pinTop: state.pinTop,
+        scrollTop: state.scroller ? Math.round(state.scroller.scrollTop) : null,
+        scroller: state.scroller
+          ? state.scroller.id || state.scroller.tagName
+          : null,
+        active: state.activeItem
+          ? state.activeItem.id || state.activeItem.tagName
+          : null,
+        guards: !!state.inputAbort,
+      });
+    } catch (error) {
+      // debug only
+    }
+  }
+
+  // Fallback progress bar state (created lazily only when the native bar is
+  // clipped by a short viewport).
+  let progressEl = null;
+  let progressFill = null;
+  let progressVideo = null;
+  let progressVisible = false;
+  let progressDragging = false;
+  let noNativeBarSince = 0;
+
+  const shortsPage = () => /^\/shorts(?:\/|$)/.test(location.pathname);
+
+  const toElement = (target) => {
+    if (target instanceof Element) return target;
+    if (target && target.parentElement instanceof Element) return target.parentElement;
+    return null;
+  };
+
+  function findRoot() {
+    return document.querySelector('ytd-shorts');
+  }
+
+  function normalizeItem(el) {
+    if (!el) return null;
+    return (
+      el.closest('.reel-video-in-sequence-new') ||
+      el.closest('ytd-reel-video-renderer') ||
+      el.closest('ytd-reel-video-renderer-cow') ||
+      el
+    );
+  }
+
+  function findActiveItem(root) {
+    if (!root) return null;
+
+    // Current UI: the single live player sits inside the active slot.
+    const player = root.querySelector('#shorts-player');
+    if (player) {
+      const fromPlayer = normalizeItem(player);
+      if (fromPlayer) return fromPlayer;
+    }
+
+    // Older UI: explicit active marker.
+    const marked = root.querySelector('ytd-reel-video-renderer[is-active]');
+    if (marked) return normalizeItem(marked);
+
+    // New "COW" renderer, even if the player is still initialising.
+    const cow = root.querySelector('ytd-reel-video-renderer-cow');
+    if (cow) return normalizeItem(cow);
+
+    // Last resort: the slot closest to the middle of the viewport.
+    const items = root.querySelectorAll(
+      '.reel-video-in-sequence-new, ytd-reel-video-renderer'
+    );
+    if (!items.length) return null;
+
+    const middle = window.innerHeight / 2;
+    let best = null;
+    let bestDistance = Infinity;
+    for (const item of items) {
+      const rect = item.getBoundingClientRect();
+      if (rect.height <= 0) continue;
+      const distance = Math.abs(rect.top + rect.height / 2 - middle);
+      if (distance < bestDistance) {
+        best = item;
+        bestDistance = distance;
+      }
+    }
+    return best;
+  }
+
+  function findScroller(root, item) {
+    const known = root.querySelector('#shorts-container');
+    if (known) return known;
+
+    let node = item || root;
+    for (let i = 0; node && node !== document.documentElement && i < 40; i += 1) {
+      const style = getComputedStyle(node);
+      if (
+        /(auto|scroll|overlay)/.test(style.overflowY) &&
+        node.scrollHeight > node.clientHeight + 2
+      ) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function computePinTop() {
+    const { scroller, activeItem } = state;
+    if (!scroller || !activeItem) return null;
+    if (!scroller.isConnected || !activeItem.isConnected) return null;
+
+    const scrollerRect = scroller.getBoundingClientRect();
+    const itemRect = activeItem.getBoundingClientRect();
+    if (itemRect.height <= 0) return null;
+
+    return Math.round(scroller.scrollTop + itemRect.top - scrollerRect.top);
+  }
+
+  function alignToActive() {
+    if (!state.running) return;
+    const top = computePinTop();
+    if (top == null) return;
+    state.pinTop = top;
+    if (state.scroller && Math.abs(state.scroller.scrollTop - top) > 1) {
+      state.scroller.scrollTop = top;
+      log('aligned to', top);
+    }
+    debugState('align');
+    updateProgressBar();
+  }
+
+  /*
+   * During a settle window the scroll guard is paused so YouTube can move the
+   * player to a new Short after an intentional navigation. User input stays
+   * blocked the whole time; only programmatic movement is allowed.
+   */
+  function beginSettle(ms) {
+    if (!state.running) return;
+    const until = Date.now() + ms;
+    // Never shorten a settle window that is already running; a later event
+    // (for example yt-navigate-finish) can only extend it.
+    if (state.settlePending && until <= state.settleUntil) return;
+    state.settleUntil = until;
+    state.settlePending = true;
+    debugState('settle-start');
+    window.clearTimeout(state.settleTimer);
+    state.settleTimer = window.setTimeout(() => {
+      state.settleTimer = 0;
+      state.settlePending = false;
+      state.settleUntil = 0;
+      alignToActive();
+      debugState('settle-end');
+    }, until - Date.now());
+  }
+
+  function queueSync() {
+    if (state.syncQueued) return;
+    state.syncQueued = true;
+    requestAnimationFrame(() => {
+      state.syncQueued = false;
+      sync();
+    });
+  }
+
+  function startObserver(root) {
+    if (state.observer) state.observer.disconnect();
+    state.observer = new MutationObserver(() => queueSync());
+    state.observer.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['is-active'],
+    });
+  }
+
+  function start(root) {
+    if (state.running) return;
+    state.running = true;
+    state.root = root;
+    state.pinReady = false;
+    state.pinTop = 0;
+    document.documentElement.classList.add('nss-active');
+    attachInputGuards();
+    startObserver(root);
+    debugState('start');
+    log('started');
+  }
+
+  function deactivate() {
+    if (state.observer) {
+      state.observer.disconnect();
+      state.observer = null;
+    }
+    if (state.inputAbort) {
+      state.inputAbort.abort();
+      state.inputAbort = null;
+    }
+    window.clearTimeout(state.settleTimer);
+    window.clearTimeout(state.resizeTimer);
+    hideProgressBar(true);
+    document.documentElement.classList.remove('nss-active');
+    if (state.scroller) state.scroller.removeAttribute('data-nss-lock');
+
+    state.running = false;
+    state.root = null;
+    state.scroller = null;
+    state.activeItem = null;
+    state.pinTop = 0;
+    state.pinReady = false;
+    state.settlePending = false;
+    state.settleUntil = 0;
+    state.settleTimer = 0;
+    state.resizeTimer = 0;
+    debugState('deactivate');
+    log('stopped');
+  }
+
+  function syncState() {
+    if (!state.settingLoaded) return;
+    if (!state.enabled) {
+      deactivate();
+      return;
+    }
+    if (!shortsPage()) {
+      deactivate();
+      return;
+    }
+
+    const root = findRoot();
+    if (!root) {
+      deactivate();
+      return;
+    }
+
+    if (state.running && root !== state.root) {
+      // YouTube replaced its Shorts root; start clean on the new one.
+      if (state.scroller) state.scroller.removeAttribute('data-nss-lock');
+      if (state.observer) state.observer.disconnect();
+      state.root = root;
+      state.scroller = null;
+      state.activeItem = null;
+      state.pinReady = false;
+      startObserver(root);
+    }
+
+    if (!state.running) start(root);
+
+    const item = findActiveItem(root);
+    if (!item) return;
+
+    const scroller = findScroller(root, item);
+    if (!scroller) return;
+
+    let changed = false;
+
+    if (scroller !== state.scroller) {
+      if (state.scroller) state.scroller.removeAttribute('data-nss-lock');
+      state.scroller = scroller;
+      scroller.setAttribute('data-nss-lock', '');
+      changed = true;
+    }
+
+    if (item !== state.activeItem) {
+      state.activeItem = item;
+      changed = true;
+    }
+
+    if (!changed) return;
+
+    if (!state.pinReady) {
+      state.pinTop = computePinTop() ?? 0;
+      state.pinReady = true;
+      beginSettle(INITIAL_SETTLE_MS);
+      return;
+    }
+
+    // The active slot changed without an intentional navigation. Follow it
+    // immediately rather than opening another settle window; otherwise
+    // YouTube re-renders could keep the scroll guard paused indefinitely.
+    if (!state.settlePending) {
+      alignToActive();
+    }
+  }
+
+  function sync() {
+    syncState();
+    updateProgressBar();
+    debugState('sync');
+  }
+
+  /* ----------------------------------------------------------------------- *
+   * Input guards
+   * ----------------------------------------------------------------------- */
+
+  function insideShorts(target) {
+    const el = toElement(target);
+    return !!el && !!el.closest('ytd-shorts');
+  }
+
+  function isEditable(target) {
+    const el = toElement(target);
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    return !!el.closest(
+      'input, textarea, select, [contenteditable="true"], [contenteditable="plaintext-only"]'
+    );
+  }
+
+  function hasInnerScroller(target) {
+    const el = toElement(target);
+    if (!el) return false;
+
+    let node = el;
+    for (let i = 0; node && node !== document.body && i < 50; i += 1) {
+      if (node === state.scroller) return false;
+      if (node !== document.documentElement) {
+        const style = getComputedStyle(node);
+        if (
+          /(auto|scroll|overlay)/.test(style.overflowY) &&
+          node.scrollHeight > node.clientHeight + 2
+        ) {
+          return true;
+        }
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function isPlayerControl(target) {
+    const el = toElement(target);
+    return !!el && !!el.closest(
+      '.ytp-chrome-bottom, .ytp-progress-bar-container, .ytp-volume-panel, ' +
+        '.ytdReelVideoRendererPlayerControls, #scrubber, [role="slider"]'
+    );
+  }
+
+  function inShortsPanel(target) {
+    const el = toElement(target);
+    return !!el && !!el.closest('#shorts-panel-container, #anchored-panel');
+  }
+
+  function shouldBlock(target, event) {
+    if (!state.running || !state.enabled) return false;
+    if (!insideShorts(target)) return false;
+    if (event && (event.ctrlKey || event.metaKey)) return false;
+    if (isEditable(target)) return false;
+    // Comments, description and other side panels are their own scroll areas.
+    if (inShortsPanel(target)) return false;
+    if (hasInnerScroller(target)) return false;
+    return true;
+  }
+
+  function onWheel(event) {
+    if (!shouldBlock(event.target, event)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function onTouchMove(event) {
+    // Let pinch-zoom through.
+    if (event.touches && event.touches.length > 1) return;
+    // The seek bar and other player controls need touch dragging.
+    if (isPlayerControl(event.target)) return;
+    if (!shouldBlock(event.target, event)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function onKeyDown(event) {
+    if (!state.running || !state.enabled) return;
+    if (!BLOCKED_KEYS.has(event.key)) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (isEditable(event.target)) return;
+
+    const el = toElement(event.target);
+    if (!el) return;
+
+    // Do not break menus, listboxes, sliders or other arrow-key widgets.
+    if (el.closest(
+      '[role="menu"], [role="menuitem"], [role="listbox"], [role="option"], ' +
+        '[role="combobox"], [role="slider"], [role="textbox"], ' +
+        'tp-yt-paper-listbox, tp-yt-paper-dropdown-menu'
+    )) {
+      return;
+    }
+
+    const pageLevelFocus = el === document.body || el === document.documentElement;
+    if (!pageLevelFocus && !insideShorts(el)) return;
+    if (inShortsPanel(el)) return;
+    if (hasInnerScroller(el)) return;
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function isSpaceControl(el) {
+    if (!el || !(el instanceof Element)) return false;
+    return !!el.closest(
+      'button, a[href], input, select, textarea, summary, ' +
+        '[role="button"]:not(#player-container), [role="menuitem"], ' +
+        '[role="checkbox"], [role="switch"], [role="tab"], [role="slider"]'
+    );
+  }
+
+  /*
+   * Space is the one shortcut the Shorts player does not reliably handle
+   * itself (K works, Space often does nothing). Handle it explicitly while
+   * the lock is active, but never steal Space from a focused button, link or
+   * input.
+   */
+  function onSpaceKey(event) {
+    if (!state.running || !state.enabled) return;
+    if (event.code !== 'Space' && event.key !== ' ') return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+
+    const targetEl = toElement(event.target);
+    const activeEl = document.activeElement;
+    const focusEl =
+      activeEl && activeEl !== document.body && activeEl !== document.documentElement
+        ? activeEl
+        : targetEl;
+
+    if (!focusEl || isEditable(focusEl)) return;
+    if (isSpaceControl(targetEl) || isSpaceControl(focusEl)) return;
+
+    const player = document.querySelector('ytd-shorts #shorts-player');
+    if (!player) return;
+
+    const focusInPlayer =
+      player === focusEl ||
+      player.contains(focusEl) ||
+      !!focusEl.closest('#player-container');
+    const pageFocus =
+      focusEl === document.body || focusEl === document.documentElement;
+    if (!focusInPlayer && !pageFocus) return;
+
+    // A dialog or menu above the player should receive Space normally.
+    const dialogOpen = [...document.querySelectorAll(
+      'tp-yt-paper-dialog[opened], [role="dialog"][aria-modal="true"]'
+    )].some((dialog) => {
+      const rect = dialog.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    if (dialogOpen) return;
+
+    const video = player.querySelector('video');
+    if (!video) return;
+
+    if (event.repeat) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    try {
+      if (typeof player.playVideo === 'function' && typeof player.pauseVideo === 'function') {
+        if (video.paused) player.playVideo();
+        else player.pauseVideo();
+      } else if (video.paused) {
+        const result = video.play();
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } else {
+        video.pause();
+      }
+    } catch (error) {
+      if (video.paused) {
+        const result = video.play();
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } else {
+        video.pause();
+      }
+    }
+
+    updateProgressBar();
+  }
+
+  /* ----------------------------------------------------------------------- *
+   * Fallback progress bar
+   * ----------------------------------------------------------------------- */
+
+  function activeVideo() {
+    return document.querySelector(
+      'ytd-shorts #shorts-player video.html5-main-video, ytd-shorts #shorts-player video'
+    );
+  }
+
+  function nativeProgressVisible() {
+    const candidates = document.querySelectorAll(
+      'ytd-shorts .ytProgressBarLineProgressBarLine, ytd-shorts yt-progress-bar, ytd-shorts #scrubber'
+    );    const scroller = state.scroller;
+    const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
+
+    for (const bar of candidates) {
+      const rect = bar.getBoundingClientRect();
+      if (rect.width < 40 || rect.height <= 0) continue;
+      if (rect.top < 0 || rect.bottom > window.innerHeight) continue;
+      if (
+        scrollerRect &&
+        (rect.top < scrollerRect.top || rect.bottom > scrollerRect.bottom + 1)
+      ) {
+        continue;
+      }
+
+      const style = getComputedStyle(bar);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        Number(style.opacity) === 0
+      ) {
+        continue;
+      }
+
+      // Make sure the bar is actually on top and not covered by something.
+      const topEl = document.elementFromPoint(
+        Math.round(rect.left + rect.width / 2),
+        Math.round(rect.top + Math.max(1, rect.height / 2))
+      );
+      if (!topEl) continue;
+      if (!(bar === topEl || bar.contains(topEl) || topEl.contains(bar))) continue;
+
+      return true;
+    }
+    return false;
+  }
+
+  function nativeProgressExists() {
+    return !!document.querySelector(
+      'ytd-shorts .ytProgressBarLineProgressBarLine, ytd-shorts yt-progress-bar, ytd-shorts #scrubber'
+    );
+  }
+
+  function ensureProgressElement() {
+    if (progressEl && progressEl.isConnected) return;
+
+    progressEl = document.createElement('div');
+    progressEl.id = 'nss-progress';
+    progressEl.setAttribute('aria-hidden', 'true');
+
+    progressFill = document.createElement('div');
+    progressFill.className = 'nss-progress-fill';
+    progressEl.appendChild(progressFill);
+
+    (document.body || document.documentElement).appendChild(progressEl);
+
+    progressEl.addEventListener('pointerdown', onProgressPointerDown, {
+      passive: false,
+    });
+    progressEl.addEventListener('pointermove', onProgressPointerMove, {
+      passive: false,
+    });
+    progressEl.addEventListener('pointerup', onProgressPointerUp);
+    progressEl.addEventListener('pointercancel', onProgressPointerUp);
+  }
+
+  function bindProgressVideo(video) {
+    if (progressVideo === video) return;
+    if (progressVideo) unbindProgressVideo();
+    progressVideo = video;
+    if (!progressVideo) return;
+    progressVideo.addEventListener('timeupdate', updateProgressFill);
+    progressVideo.addEventListener('durationchange', updateProgressFill);
+    progressVideo.addEventListener('loadedmetadata', updateProgressFill);
+    progressVideo.addEventListener('seeking', updateProgressFill);
+    progressVideo.addEventListener('seeked', updateProgressFill);
+  }
+
+  function unbindProgressVideo() {
+    if (!progressVideo) return;
+    progressVideo.removeEventListener('timeupdate', updateProgressFill);
+    progressVideo.removeEventListener('durationchange', updateProgressFill);
+    progressVideo.removeEventListener('loadedmetadata', updateProgressFill);
+    progressVideo.removeEventListener('seeking', updateProgressFill);
+    progressVideo.removeEventListener('seeked', updateProgressFill);
+    progressVideo = null;
+  }
+
+  function updateProgressFill() {
+    if (!progressFill || !progressVideo) return;
+    const duration = progressVideo.duration;
+    const ratio =
+      Number.isFinite(duration) && duration > 0
+        ? Math.min(1, Math.max(0, progressVideo.currentTime / duration))
+        : 0;
+    progressFill.style.width = `${(ratio * 100).toFixed(2)}%`;
+  }
+
+  function seekProgress(clientX) {
+    const video = progressVideo || activeVideo();
+    if (!video || !progressEl) return;
+    const rect = progressEl.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    if (Number.isFinite(video.duration) && video.duration > 0) {
+      video.currentTime = ratio * video.duration;
+      updateProgressFill();
+    }
+  }
+
+  function onProgressPointerDown(event) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    event.stopPropagation();
+    progressDragging = true;
+    if (progressEl && progressEl.setPointerCapture) {
+      try {
+        progressEl.setPointerCapture(event.pointerId);
+      } catch (error) {
+        // pointer capture can fail if the pointer is already gone
+      }
+    }
+    seekProgress(event.clientX);
+  }
+
+  function onProgressPointerMove(event) {
+    if (!progressDragging) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    event.stopPropagation();
+    seekProgress(event.clientX);
+  }
+
+  function onProgressPointerUp(event) {
+    if (!progressDragging) return;
+    progressDragging = false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    event.stopPropagation();
+    if (progressEl && progressEl.releasePointerCapture) {
+      try {
+        progressEl.releasePointerCapture(event.pointerId);
+      } catch (error) {
+        // ignore
+      }
+    }
+  }
+
+  function hideProgressBar(destroy = false) {
+    if (progressEl && progressEl.dataset.visible) delete progressEl.dataset.visible;
+    if (progressVisible) {
+      progressVisible = false;
+      unbindProgressVideo();
+    }
+    progressDragging = false;
+    if (destroy) {
+      noNativeBarSince = 0;
+      if (progressEl) {
+        progressEl.remove();
+        progressEl = null;
+        progressFill = null;
+      }
+      unbindProgressVideo();
+    }
+  }
+
+  function updateProgressBar() {
+    if (!state.running || !state.enabled) {
+      hideProgressBar(false);
+      return;
+    }
+
+    const player = document.querySelector('ytd-shorts #shorts-player');
+    const video = activeVideo();
+    if (!player || !video) {
+      hideProgressBar(false);
+      return;
+    }
+
+    if (nativeProgressVisible()) {
+      noNativeBarSince = 0;
+      hideProgressBar(false);
+      return;
+    }
+
+    const rect = player.getBoundingClientRect();
+    const scroller = state.scroller;
+    const visibleBottom = scroller
+      ? Math.min(window.innerHeight, scroller.getBoundingClientRect().bottom)
+      : window.innerHeight;
+    const playerClipped = rect.bottom > visibleBottom + 1;
+
+    const left = Math.max(0, rect.left);
+    const right = Math.min(window.innerWidth, rect.right);
+    if (right - left < 80 || rect.height <= 0) {
+      hideProgressBar(false);
+      return;
+    }
+
+    const nativeExists = nativeProgressExists();
+    if (!playerClipped && !nativeExists) {
+      // The player is fully visible and YouTube has not drawn its progress
+      // bar yet. Wait a moment before adding a fallback so a loading page
+      // does not flash one.
+      if (!noNativeBarSince) noNativeBarSince = performance.now();
+      if (performance.now() - noNativeBarSince < 3000) {
+        hideProgressBar(false);
+        return;
+      }
+    } else {
+      noNativeBarSince = 0;
+    }
+
+    ensureProgressElement();
+    progressEl.style.left = `${Math.round(left)}px`;
+    progressEl.style.width = `${Math.round(right - left)}px`;
+    progressEl.dataset.visible = '1';
+
+    if (!progressVisible || progressVideo !== video) {
+      progressVisible = true;
+      bindProgressVideo(video);
+      updateProgressFill();
+    }
+  }
+
+  function onMouseDown(event) {
+    if (event.button !== 1) return;
+    if (!shouldBlock(event.target, event)) return;
+    const el = toElement(event.target);
+    if (el && el.closest('a[href]')) return; // middle-click a link: keep it
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function onAuxClick(event) {
+    if (event.button !== 1) return;
+    if (!shouldBlock(event.target, event)) return;
+    const el = toElement(event.target);
+    if (el && el.closest('a[href]')) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function onScroll(event) {
+    debugState('scroll');
+    if (!state.running || !state.enabled) return;
+    if (state.settlePending) {
+      debugState('scroll-settling');
+      return;
+    }
+
+    const scroller = state.scroller;
+    if (!scroller || event.target !== scroller) return;
+
+    if (Math.abs(scroller.scrollTop - state.pinTop) <= 1) return;
+    scroller.scrollTop = state.pinTop;
+    debugState('scroll-reset');
+    log('snapped back to', state.pinTop);
+  }
+
+  function onResize() {
+    if (!state.running) return;
+    window.clearTimeout(state.resizeTimer);
+    state.resizeTimer = window.setTimeout(() => {
+      if (!state.running) return;
+      beginSettle(350);
+      updateProgressBar();
+    }, 200);
+  }
+
+  function onFullscreenChange() {
+    if (!state.running) return;
+    beginSettle(500);
+    updateProgressBar();
+    queueSync();
+  }
+
+  function onAnyClick(event) {
+    if (!state.running) return;
+    const el = toElement(event.target);
+    const anchor = el && el.closest('a[href]');
+    if (!anchor) return;
+    if (!insideShorts(anchor)) return;
+    // A clicked link can take a while to load; give the navigation room.
+    beginSettle(NAV_SETTLE_MS * 2);
+  }
+
+  function attachInputGuards() {
+    if (state.inputAbort) return;
+    const controller = new AbortController();
+    state.inputAbort = controller;
+    const { signal } = controller;
+
+    window.addEventListener('wheel', onWheel, {
+      capture: true,
+      passive: false,
+      signal,
+    });
+    window.addEventListener('touchmove', onTouchMove, {
+      capture: true,
+      passive: false,
+      signal,
+    });
+    window.addEventListener('keydown', onKeyDown, { capture: true, signal });
+    window.addEventListener('mousedown', onMouseDown, { capture: true, signal });
+    window.addEventListener('auxclick', onAuxClick, { capture: true, signal });
+    window.addEventListener('resize', onResize, { signal });
+    document.addEventListener('scroll', onScroll, {
+      capture: true,
+      passive: true,
+      signal,
+    });
+    debugState('guards');
+    document.addEventListener('click', onAnyClick, { capture: true, signal });
+    document.addEventListener('fullscreenchange', onFullscreenChange, { signal });
+  }
+
+  /* ----------------------------------------------------------------------- *
+   * SPA lifecycle and settings
+   * ----------------------------------------------------------------------- */
+
+  function checkUrl() {
+    if (location.href === state.lastHref) return false;
+    state.lastHref = location.href;
+
+    if (!shortsPage()) {
+      deactivate();
+      return true;
+    }
+
+    if (state.running) beginSettle(NAV_SETTLE_MS);
+    return true;
+  }
+
+  function onNavigateStart() {
+    if (state.running) beginSettle(NAV_SETTLE_MS);
+  }
+
+  function onNavigateFinish() {
+    checkUrl();
+    if (state.running) beginSettle(NAV_SETTLE_MS);
+    queueSync();
+  }
+
+  function onPopState() {
+    checkUrl();
+    if (state.running) beginSettle(NAV_SETTLE_MS);
+    queueSync();
+  }
+
+  function applyEnabled() {
+    if (!state.enabled) {
+      deactivate();
+      return;
+    }
+    sync();
+  }
+
+  function readSetting() {
+    try {
+      chrome.storage.sync.get({ enabled: DEFAULT_ENABLED }, (data) => {
+        const error = chrome.runtime && chrome.runtime.lastError;
+        if (!error && data && !state.settingLoaded) {
+          state.enabled = data.enabled !== false;
+        }
+        state.settingLoaded = true;
+        applyEnabled();
+      });
+    } catch (error) {
+      if (!state.settingLoaded) {
+        state.enabled = DEFAULT_ENABLED;
+        state.settingLoaded = true;
+      }
+      applyEnabled();
+    }
+  }
+
+  function init() {
+    readSetting();
+
+    try {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'sync' || !changes.enabled) return;
+        state.enabled = changes.enabled.newValue !== false;
+        state.settingLoaded = true;
+        applyEnabled();
+      });
+    } catch (error) {
+      // storage events unavailable; the setting was still read once
+    }
+
+    document.addEventListener('yt-navigate-start', onNavigateStart, true);
+    document.addEventListener('yt-navigate-finish', onNavigateFinish, true);
+    window.addEventListener('popstate', onPopState, true);
+    window.addEventListener('keydown', onSpaceKey, true);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      checkUrl();
+      queueSync();
+    });
+
+    // Safety net for SPA changes and for the feed appearing after load.
+    window.setInterval(() => {
+      checkUrl();
+      if (state.enabled && shortsPage()) sync();
+    }, URL_POLL_MS);
+
+    if (DEBUG) {
+      globalThis.__nss = { state, sync, deactivate, beginSettle };
+    }
+  }
+
+  init();
+})();

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>No Scroll for Shorts</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="card">
+      <header class="hero">
+        <div class="mark" aria-hidden="true"><i></i><i></i></div>
+        <div class="hero-text">
+          <h1>No Scroll for Shorts</h1>
+          <p class="subtitle">One Short at a time.</p>
+        </div>
+      </header>
+
+      <label class="row" for="enabled">
+        <span class="row-text">
+          <span class="row-title">Lock Shorts scrolling</span>
+          <span class="row-hint" id="hint">Scroll, swipe and arrow keys are blocked.</span>
+        </span>
+        <span class="switch">
+          <input id="enabled" type="checkbox" role="switch" aria-describedby="hint" checked />
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        </span>
+      </label>
+
+      <p class="footnote">
+        Works on <strong>youtube.com/shorts</strong>. Changes apply instantly — no refresh
+        needed.
+      </p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>
