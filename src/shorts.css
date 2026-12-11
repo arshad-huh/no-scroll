@@ -15,6 +15,7 @@ html.nss-active {
  * scroller with overflow-y: scroll, so this is the first line of defence.
  */
 html.nss-active #shorts-container,
+html.nss-active #carousel-scrollable-wrapper,
 html.nss-active [data-nss-lock] {
   overflow: hidden !important;
   overflow-y: hidden !important;
@@ -25,10 +26,34 @@ html.nss-active [data-nss-lock] {
 }
 
 html.nss-active #shorts-container::-webkit-scrollbar,
+html.nss-active #carousel-scrollable-wrapper::-webkit-scrollbar,
 html.nss-active [data-nss-lock]::-webkit-scrollbar {
   width: 0 !important;
   height: 0 !important;
   display: none !important;
+}
+
+/*
+ * Mobile Shorts is a transform-driven carousel. The swipe is handled in
+ * JavaScript by a gesture overlay, so the touch-action rule above and the
+ * capture-phase touch guard in content.js both apply to the carousel and
+ * its overlay.
+ */
+html.nss-active shorts-carousel,
+html.nss-active ytm-shorts-gesture-overlay-controls,
+html.nss-active .ytmShortsGestureOverlayControlsGestureContainer,
+html.nss-active .ytmShortsGestureOverlayControlsMenuGestureArea {
+  touch-action: pan-x pinch-zoom !important;
+}
+
+/*
+ * When the document itself is the feed scroller (mobile layouts that do not
+ * use #shorts-container), freeze the document as well.
+ */
+html.nss-active.nss-doc-lock,
+html.nss-active.nss-doc-lock body {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
 }
 
 /*

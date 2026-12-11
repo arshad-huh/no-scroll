@@ -21,6 +21,7 @@
   const INITIAL_SETTLE_MS = 1400;
   const NAV_SETTLE_MS = 1000;
   const URL_POLL_MS = 900;
+  const PIN_CHECK_MS = 250;
   const BLOCKED_KEYS = new Set([
     'ArrowUp',
     'ArrowDown',
@@ -87,6 +88,55 @@
   let progressDragging = false;
   let noNativeBarSince = 0;
 
+  // Tracks a single-finger touch so the mobile carousel's own gesture
+  // handler never receives a vertical swipe.
+  const touchGuard = {
+    active: false,
+    allowed: false,
+    blocked: false,
+    startX: 0,
+    startY: 0,
+    log: [],
+  };
+
+  // The mobile carousel also reacts to pointer events. Keep a matching guard
+  // so a blocked touch swipe cannot be interpreted as a pointer gesture.
+  const pointerGuard = {
+    active: false,
+    allowed: false,
+    blocked: false,
+    id: null,
+    startX: 0,
+    startY: 0,
+  };
+
+  function gestureAllowed(target, event) {
+    return (
+      isEditable(target) ||
+      inShortsPanel(target) ||
+      isPlayerControl(target) ||
+      !shouldBlock(target, event)
+    );
+  }
+
+  function debugTouch(label, extra = {}) {
+    if (!DEBUG) return;
+    try {
+      const entry = {
+        label,
+        active: touchGuard.active,
+        allowed: touchGuard.allowed,
+        blocked: touchGuard.blocked,
+        ...extra,
+      };
+      touchGuard.log.push(entry);
+      if (touchGuard.log.length > 40) touchGuard.log.shift();
+      document.documentElement.dataset.nssTouch = JSON.stringify(entry);
+    } catch (error) {
+      // debug only
+    }
+  }
+
   const shortsPage = () => /^\/shorts(?:\/|$)/.test(location.pathname);
 
   const toElement = (target) => {
@@ -96,15 +146,24 @@
   };
 
   function findRoot() {
-    return document.querySelector('ytd-shorts');
+    return (
+      document.querySelector('ytd-shorts, ytm-shorts, shorts-carousel') ||
+      // Mobile YouTube keeps the Shorts player under ytm-app. Using it as a
+      // fallback lets the guards start before the carousel has mounted.
+      document.querySelector('ytm-app') ||
+      null
+    );
   }
 
   function normalizeItem(el) {
     if (!el) return null;
     return (
+      el.closest('#carousel-player-slot') ||
       el.closest('.reel-video-in-sequence-new') ||
       el.closest('ytd-reel-video-renderer') ||
       el.closest('ytd-reel-video-renderer-cow') ||
+      el.closest('ytm-reel-video-renderer') ||
+      el.closest('ytm-shorts-player-renderer') ||
       el
     );
   }
@@ -112,24 +171,36 @@
   function findActiveItem(root) {
     if (!root) return null;
 
-    // Current UI: the single live player sits inside the active slot.
-    const player = root.querySelector('#shorts-player');
+    // Current UI: the single live player sits inside the active slot. On
+    // mobile web the player is #movie_player, also inside the floating slot.
+    const player = root.querySelector(
+      '#shorts-player, #movie_player, ytm-shorts-player-renderer'
+    );
     if (player) {
       const fromPlayer = normalizeItem(player);
       if (fromPlayer) return fromPlayer;
     }
 
+    // Mobile web: one floating player slot is repositioned over the active
+    // carousel item.
+    const mobileSlot = root.querySelector('#carousel-player-slot');
+    if (mobileSlot) return mobileSlot;
+
     // Older UI: explicit active marker.
-    const marked = root.querySelector('ytd-reel-video-renderer[is-active]');
+    const marked = root.querySelector(
+      'ytd-reel-video-renderer[is-active], ytm-reel-video-renderer[is-active]'
+    );
     if (marked) return normalizeItem(marked);
 
     // New "COW" renderer, even if the player is still initialising.
-    const cow = root.querySelector('ytd-reel-video-renderer-cow');
+    const cow = root.querySelector(
+      'ytd-reel-video-renderer-cow, ytm-reel-video-renderer-cow'
+    );
     if (cow) return normalizeItem(cow);
 
     // Last resort: the slot closest to the middle of the viewport.
     const items = root.querySelectorAll(
-      '.reel-video-in-sequence-new, ytd-reel-video-renderer'
+      '.reel-video-in-sequence-new, ytd-reel-video-renderer, ytm-reel-video-renderer'
     );
     if (!items.length) return null;
 
@@ -152,6 +223,11 @@
     const known = root.querySelector('#shorts-container');
     if (known) return known;
 
+    // Mobile web: the carousel viewport. It moves by transform rather than
+    // scrollTop, but it is still the feed element to freeze.
+    const carousel = root.querySelector('#carousel-scrollable-wrapper');
+    if (carousel) return carousel;
+
     let node = item || root;
     for (let i = 0; node && node !== document.documentElement && i < 40; i += 1) {
       const style = getComputedStyle(node);
@@ -163,19 +239,59 @@
       }
       node = node.parentElement;
     }
-    return null;
+
+    const doc = document.scrollingElement;
+    if (doc && doc.scrollHeight > doc.clientHeight + 2) return doc;
+
+    // Last resort: lock the document itself so a late-mounting feed cannot
+    // scroll the page underneath the guards.
+    return doc || document.body;
+  }
+
+  function isDocScroller(scroller) {
+    const doc = document.scrollingElement;
+    return (
+      scroller === doc ||
+      scroller === document.body ||
+      scroller === document.documentElement
+    );
+  }
+
+  function getScrollerTop(scroller = state.scroller) {
+    if (!scroller) return 0;
+    if (isDocScroller(scroller)) {
+      const doc = document.scrollingElement;
+      return window.scrollY || (doc ? doc.scrollTop : 0);
+    }
+    return scroller.scrollTop;
+  }
+
+  function setScrollerTop(scroller, top) {
+    if (!scroller) return;
+    if (isDocScroller(scroller)) {
+      const doc = document.scrollingElement;
+      if (doc) doc.scrollTop = top;
+      else window.scrollTo(0, top);
+      return;
+    }
+    scroller.scrollTop = top;
+  }
+
+  function computeItemTop(item, scroller) {
+    if (!item || !scroller || !item.isConnected) return null;
+    const itemRect = item.getBoundingClientRect();
+    if (itemRect.height <= 0) return null;
+
+    if (isDocScroller(scroller)) {
+      return Math.round(getScrollerTop(scroller) + itemRect.top);
+    }
+
+    const scrollerRect = scroller.getBoundingClientRect();
+    return Math.round(scroller.scrollTop + itemRect.top - scrollerRect.top);
   }
 
   function computePinTop() {
-    const { scroller, activeItem } = state;
-    if (!scroller || !activeItem) return null;
-    if (!scroller.isConnected || !activeItem.isConnected) return null;
-
-    const scrollerRect = scroller.getBoundingClientRect();
-    const itemRect = activeItem.getBoundingClientRect();
-    if (itemRect.height <= 0) return null;
-
-    return Math.round(scroller.scrollTop + itemRect.top - scrollerRect.top);
+    return computeItemTop(state.activeItem, state.scroller);
   }
 
   function alignToActive() {
@@ -260,8 +376,10 @@
     window.clearTimeout(state.settleTimer);
     window.clearTimeout(state.resizeTimer);
     hideProgressBar(true);
-    document.documentElement.classList.remove('nss-active');
+    document.documentElement.classList.remove('nss-active', 'nss-doc-lock');
     if (state.scroller) state.scroller.removeAttribute('data-nss-lock');
+    resetTouchGuard();
+    resetPointerGuard();
 
     state.running = false;
     state.root = null;
@@ -290,7 +408,13 @@
 
     const root = findRoot();
     if (!root) {
-      deactivate();
+      if (!shortsPage()) {
+        deactivate();
+        return;
+      }
+      // The Shorts UI may not have mounted yet. Keep the guards active so a
+      // swipe during loading cannot escape the lock.
+      if (!state.running) start(document.body);
       return;
     }
 
@@ -302,6 +426,7 @@
       state.scroller = null;
       state.activeItem = null;
       state.pinReady = false;
+      document.documentElement.classList.remove('nss-doc-lock');
       startObserver(root);
     }
 
@@ -319,28 +444,53 @@
       if (state.scroller) state.scroller.removeAttribute('data-nss-lock');
       state.scroller = scroller;
       scroller.setAttribute('data-nss-lock', '');
+      const doc = document.scrollingElement;
+      document.documentElement.classList.toggle(
+        'nss-doc-lock',
+        scroller === doc ||
+          scroller === document.body ||
+          scroller === document.documentElement
+      );
       changed = true;
     }
-
-    if (item !== state.activeItem) {
-      state.activeItem = item;
-      changed = true;
-    }
-
-    if (!changed) return;
 
     if (!state.pinReady) {
+      state.activeItem = item;
       state.pinTop = computePinTop() ?? 0;
       state.pinReady = true;
       beginSettle(INITIAL_SETTLE_MS);
       return;
     }
 
-    // The active slot changed without an intentional navigation. Follow it
-    // immediately rather than opening another settle window; otherwise
-    // YouTube re-renders could keep the scroll guard paused indefinitely.
+    // Enforce the locked position on every sync, not only on scroll events.
+    // The feed can be scrolled before the guards attach, or YouTube can move
+    // it programmatically without a scroll event.
+    if (!state.settlePending && enforcePin()) return;
+
+    if (item !== state.activeItem) {
+      if (!state.settlePending) {
+        const top = computeItemTop(item, scroller);
+        if (top == null || Math.abs(top - state.pinTop) > 1) {
+          setScrollerTop(scroller, state.pinTop);
+          debugState('pin-restore');
+          return;
+        }
+      }
+      state.activeItem = item;
+      changed = true;
+    }
+
+    if (!changed) return;
+
     if (!state.settlePending) {
-      alignToActive();
+      const top = computePinTop();
+      if (top != null && Math.abs(top - state.pinTop) <= 1) {
+        state.pinTop = top;
+        alignToActive();
+      } else {
+        setScrollerTop(scroller, state.pinTop);
+        debugState('pin-restore');
+      }
     }
   }
 
@@ -350,13 +500,50 @@
     debugState('sync');
   }
 
+  function enforcePin() {
+    if (
+      !state.running ||
+      !state.enabled ||
+      !state.pinReady ||
+      state.settlePending
+    ) {
+      return false;
+    }
+    const scroller = state.scroller;
+    if (!scroller) return false;
+    if (!state.activeItem || !state.activeItem.isConnected) return false;
+    if (Math.abs(getScrollerTop(scroller) - state.pinTop) <= 1) return false;
+    setScrollerTop(scroller, state.pinTop);
+    debugState('pin-restore');
+    return true;
+  }
+
   /* ----------------------------------------------------------------------- *
    * Input guards
    * ----------------------------------------------------------------------- */
 
   function insideShorts(target) {
     const el = toElement(target);
-    return !!el && !!el.closest('ytd-shorts');
+    if (!el) return false;
+    if (el === document.body || el === document.documentElement) return true;
+    if (
+      el.closest(
+        'ytd-shorts, ytm-shorts, shorts-carousel, #carousel-scrollable-wrapper, ' +
+          '#shorts-container, #movie_player, #player, ' +
+          'ytm-shorts-gesture-overlay-controls'
+      )
+    ) {
+      return true;
+    }
+    if (
+      state.scroller &&
+      state.scroller !== document.body &&
+      state.scroller !== document.documentElement &&
+      state.scroller.contains(el)
+    ) {
+      return true;
+    }
+    return !!state.activeItem && state.activeItem.contains(el);
   }
 
   function isEditable(target) {
@@ -375,6 +562,14 @@
     let node = el;
     for (let i = 0; node && node !== document.body && i < 50; i += 1) {
       if (node === state.scroller) return false;
+      if (
+        node.matches(
+          '#shorts-container, #carousel-scrollable-wrapper, ytd-shorts, ' +
+            'ytm-shorts, shorts-carousel'
+        )
+      ) {
+        return false;
+      }
       if (node !== document.documentElement) {
         const style = getComputedStyle(node);
         if (
@@ -399,7 +594,11 @@
 
   function inShortsPanel(target) {
     const el = toElement(target);
-    return !!el && !!el.closest('#shorts-panel-container, #anchored-panel');
+    return !!el && !!el.closest(
+      '#shorts-panel-container, #anchored-panel, ' +
+        'ytm-bottom-sheet-renderer, bottom-sheet-container, ' +
+        'ytm-engagement-panel, [role="dialog"]'
+    );
   }
 
   function shouldBlock(target, event) {
@@ -419,14 +618,135 @@
     event.stopImmediatePropagation();
   }
 
+  function resetTouchGuard() {
+    touchGuard.active = false;
+    touchGuard.allowed = false;
+    touchGuard.blocked = false;
+  }
+
+  function onTouchStart(event) {
+    if (!state.running || !state.enabled) {
+      resetTouchGuard();
+      return;
+    }
+    if (!event.touches || event.touches.length !== 1) {
+      resetTouchGuard();
+      return;
+    }
+
+    const touch = event.touches[0];
+    touchGuard.active = true;
+    touchGuard.startX = touch.clientX;
+    touchGuard.startY = touch.clientY;
+    touchGuard.blocked = false;
+    touchGuard.allowed = gestureAllowed(event.target, event);
+    debugTouch('start', {
+      target:
+        event.target && event.target.tagName
+          ? event.target.tagName + '.' + String(event.target.className || '').slice(0, 60)
+          : null,
+      inPanel: inShortsPanel(event.target),
+      inControl: isPlayerControl(event.target),
+      shouldBlock: shouldBlock(event.target, event),
+    });
+  }
+
   function onTouchMove(event) {
     // Let pinch-zoom through.
     if (event.touches && event.touches.length > 1) return;
-    // The seek bar and other player controls need touch dragging.
-    if (isPlayerControl(event.target)) return;
-    if (!shouldBlock(event.target, event)) return;
+
+    if (!touchGuard.active) {
+      // Synthetic touchmove without a recorded touchstart: stay conservative.
+      debugTouch('move-no-start', {
+        shouldBlock: shouldBlock(event.target, event),
+        inControl: isPlayerControl(event.target),
+      });
+      if (isPlayerControl(event.target)) return;
+      if (!shouldBlock(event.target, event)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+
+    if (touchGuard.allowed) {
+      debugTouch('move-allowed');
+      return;
+    }
+
+    const touch = event.touches && event.touches[0];
+    if (!touch) return;
+
+    const dx = Math.abs(touch.clientX - touchGuard.startX);
+    const dy = Math.abs(touch.clientY - touchGuard.startY);
+    debugTouch('move', { dx, dy });
+    if (dy < 12 && dx < 12) return;
+    // Horizontal drags (seek) and taps are left alone; only a vertical feed
+    // swipe is cancelled.
+    if (dy <= dx) return;
+
+    touchGuard.blocked = true;
+    debugTouch('move-blocked', { dx, dy });
     event.preventDefault();
     event.stopImmediatePropagation();
+  }
+
+  function onTouchEnd(event) {
+    if (!touchGuard.active) return;
+    debugTouch('end', { wasBlocked: touchGuard.blocked });
+    if (touchGuard.blocked) {
+      // The mobile carousel decides on touchend as well; stopping it here
+      // keeps a blocked swipe from navigating.
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    resetTouchGuard();
+  }
+
+  function resetPointerGuard() {
+    pointerGuard.active = false;
+    pointerGuard.allowed = false;
+    pointerGuard.blocked = false;
+    pointerGuard.id = null;
+  }
+
+  function onPointerDown(event) {
+    if (event.pointerType === 'mouse' || !event.isPrimary) {
+      resetPointerGuard();
+      return;
+    }
+    if (!state.running || !state.enabled) {
+      resetPointerGuard();
+      return;
+    }
+    pointerGuard.active = true;
+    pointerGuard.id = event.pointerId;
+    pointerGuard.startX = event.clientX;
+    pointerGuard.startY = event.clientY;
+    pointerGuard.blocked = false;
+    pointerGuard.allowed = gestureAllowed(event.target, event);
+  }
+
+  function onPointerMove(event) {
+    if (!pointerGuard.active || event.pointerId !== pointerGuard.id) return;
+    if (!event.isPrimary || pointerGuard.allowed) return;
+
+    const dx = Math.abs(event.clientX - pointerGuard.startX);
+    const dy = Math.abs(event.clientY - pointerGuard.startY);
+    if (dy < 12 && dx < 12) return;
+    if (dy <= dx) return;
+
+    pointerGuard.blocked = true;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function onPointerUp(event) {
+    if (!pointerGuard.active || event.pointerId !== pointerGuard.id) return;
+    if (pointerGuard.blocked) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    resetPointerGuard();
   }
 
   function onKeyDown(event) {
@@ -465,6 +785,12 @@
     );
   }
 
+  function activePlayer() {
+    return document.querySelector(
+      'ytd-shorts #shorts-player, ytm-shorts-player-renderer, #movie_player, #shorts-player'
+    );
+  }
+
   /*
    * Space is the one shortcut the Shorts player does not reliably handle
    * itself (K works, Space often does nothing). Handle it explicitly while
@@ -486,7 +812,7 @@
     if (!focusEl || isEditable(focusEl)) return;
     if (isSpaceControl(targetEl) || isSpaceControl(focusEl)) return;
 
-    const player = document.querySelector('ytd-shorts #shorts-player');
+    const player = activePlayer();
     if (!player) return;
 
     const focusInPlayer =
@@ -546,14 +872,19 @@
 
   function activeVideo() {
     return document.querySelector(
-      'ytd-shorts #shorts-player video.html5-main-video, ytd-shorts #shorts-player video'
+      'ytd-shorts #shorts-player video.html5-main-video, ' +
+        'ytd-shorts #shorts-player video, ' +
+        '#movie_player video.html5-main-video, #movie_player video, ' +
+        '#shorts-player video, ytm-shorts-player-renderer video'
     );
   }
 
   function nativeProgressVisible() {
     const candidates = document.querySelectorAll(
-      'ytd-shorts .ytProgressBarLineProgressBarLine, ytd-shorts yt-progress-bar, ytd-shorts #scrubber'
-    );    const scroller = state.scroller;
+      '.ytProgressBarLineProgressBarLine, yt-progress-bar, #scrubber, ' +
+        '.ytp-progress-bar-container'
+    );
+    const scroller = state.scroller;
     const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
 
     for (const bar of candidates) {
@@ -591,7 +922,8 @@
 
   function nativeProgressExists() {
     return !!document.querySelector(
-      'ytd-shorts .ytProgressBarLineProgressBarLine, ytd-shorts yt-progress-bar, ytd-shorts #scrubber'
+      '.ytProgressBarLineProgressBarLine, yt-progress-bar, #scrubber, ' +
+        '.ytp-progress-bar-container'
     );
   }
 
@@ -725,7 +1057,7 @@
       return;
     }
 
-    const player = document.querySelector('ytd-shorts #shorts-player');
+    const player = activePlayer();
     const video = activeVideo();
     if (!player || !video) {
       hideProgressBar(false);
@@ -805,10 +1137,22 @@
     }
 
     const scroller = state.scroller;
-    if (!scroller || event.target !== scroller) return;
+    if (!scroller) return;
 
-    if (Math.abs(scroller.scrollTop - state.pinTop) <= 1) return;
-    scroller.scrollTop = state.pinTop;
+    if (isDocScroller(scroller)) {
+      if (
+        event.target !== document &&
+        event.target !== document.documentElement &&
+        event.target !== document.body
+      ) {
+        return;
+      }
+    } else if (event.target !== scroller) {
+      return;
+    }
+
+    if (Math.abs(getScrollerTop(scroller) - state.pinTop) <= 1) return;
+    setScrollerTop(scroller, state.pinTop);
     debugState('scroll-reset');
     log('snapped back to', state.pinTop);
   }
@@ -851,7 +1195,42 @@
       passive: false,
       signal,
     });
+    window.addEventListener('touchstart', onTouchStart, {
+      capture: true,
+      passive: true,
+      signal,
+    });
     window.addEventListener('touchmove', onTouchMove, {
+      capture: true,
+      passive: false,
+      signal,
+    });
+    window.addEventListener('touchend', onTouchEnd, {
+      capture: true,
+      passive: false,
+      signal,
+    });
+    window.addEventListener('touchcancel', resetTouchGuard, {
+      capture: true,
+      passive: true,
+      signal,
+    });
+    window.addEventListener('pointerdown', onPointerDown, {
+      capture: true,
+      passive: true,
+      signal,
+    });
+    window.addEventListener('pointermove', onPointerMove, {
+      capture: true,
+      passive: false,
+      signal,
+    });
+    window.addEventListener('pointerup', onPointerUp, {
+      capture: true,
+      passive: false,
+      signal,
+    });
+    window.addEventListener('pointercancel', onPointerUp, {
       capture: true,
       passive: false,
       signal,
@@ -960,8 +1339,12 @@
       if (state.enabled && shortsPage()) sync();
     }, URL_POLL_MS);
 
+    // Fast safety net for programmatic feed movement that does not emit a
+    // scroll event. No-op when the lock is inactive or settling.
+    window.setInterval(enforcePin, PIN_CHECK_MS);
+
     if (DEBUG) {
-      globalThis.__nss = { state, sync, deactivate, beginSettle };
+      globalThis.__nss = { state, touchGuard, sync, deactivate, beginSettle, shouldBlock };
     }
   }
 

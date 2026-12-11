@@ -1,6 +1,7 @@
 # No Scroll for Shorts
 
-A small Chrome extension that keeps YouTube Shorts on **one Short at a time**.
+A small Chrome extension that keeps YouTube Shorts on **one Short at a time**, on
+both the desktop and mobile web versions of YouTube.
 
 While it is on, the Shorts feed does not scroll. You can watch, listen, pause, seek,
 open comments, change the volume, and go fullscreen — but the wheel, trackpad,
@@ -24,6 +25,10 @@ Short once it loads. You can also toggle the extension off at any time.
 After that, the extension works on every Shorts page you visit. Click the toolbar
 icon to turn the lock on or off.
 
+On a phone, use a Chromium-based browser that supports extensions (for example
+Kiwi Browser or Edge Canary). Chrome for Android itself does not allow extensions.
+The mobile web layout at `m.youtube.com` is supported.
+
 Loading the extension folder is enough for personal use. Publishing to the Chrome
 Web Store is optional.
 
@@ -39,6 +44,7 @@ Web Store is optional.
 ## What stays usable
 
 - Play/pause, mute, volume, captions and fullscreen.
+- Both the desktop Shorts layout and the mobile web layout (`m.youtube.com`).
 - Space toggles play/pause, even though the Shorts player often ignores Space
   itself.
 - The seek bar, including touch dragging.
@@ -89,6 +95,13 @@ the player. Older `ytd-reel-video-renderer[is-active]` pages are supported as a
 fallback, and the scroll container is also discovered dynamically if YouTube
 renames it.
 
+On mobile web, YouTube renders a transform-driven carousel (`shorts-carousel`)
+with a touch gesture overlay instead of a native scrolling feed. The extension
+locks `#carousel-scrollable-wrapper`, cancels vertical touch and pointer drags in
+the capture phase, and keeps the carousel on the same Short. Horizontal seek
+gestures, player controls, and the comments/description bottom sheet are left
+alone.
+
 Current selectors (December 2026):
 
 | Part | Selector |
@@ -99,6 +112,11 @@ Current selectors (December 2026):
 | Older active slot | `ytd-reel-video-renderer[is-active]` |
 | Navigation arrows | `#navigation-button-up`, `#navigation-button-down`, `.navigation-container` |
 | Comments / description panel | `#shorts-panel-container`, `#anchored-panel` |
+| Mobile Shorts root | `shorts-carousel` (inside `ytm-app`) |
+| Mobile feed | `#carousel-scrollable-wrapper` |
+| Mobile active slot | `#carousel-player-slot` |
+| Mobile player | `#movie_player` |
+| Mobile comments / description | `ytm-engagement-panel`, `bottom-sheet-container` |
 
 These are YouTube internals and can change at any time; the code keeps fallbacks
 for each one.
@@ -121,6 +139,10 @@ No build step, no dependencies, no background worker, no external requests.
 
 - **Nothing happens on a Shorts tab:** refresh the tab after installing or
   reloading the extension. Also check that the popup switch is on.
+- **On a phone:** Chrome for Android does not support extensions. Use a
+  Chromium-based browser that does (for example Kiwi Browser or Edge Canary), or
+  use desktop Chrome's device toolbar. The lock works on `m.youtube.com` and on
+  YouTube's mobile layout.
 - **YouTube changed its layout:** the selector logic lives in `src/content.js` and
   includes fallbacks. Update it and reload the extension at `chrome://extensions`.
 - **It interferes with something:** click the toolbar icon and switch it off. The
@@ -134,8 +156,9 @@ No build step, no dependencies, no background worker, no external requests.
 
 ## Limitations
 
-- Desktop Chromium only (Chrome, Edge, Brave, Opera, Vivaldi). Mobile Chrome does
-  not allow extensions.
+- Chromium-based browsers that support extensions: desktop Chrome, Edge, Brave,
+  Opera and Vivaldi, and mobile browsers such as Kiwi Browser or Edge Canary.
+  Chrome for Android itself does not allow extensions.
 - It locks the full Shorts player. It does not hide Shorts shelves on the home
   page or search results.
 - It is a self-control tool, not a security boundary. The toggle and DevTools are
